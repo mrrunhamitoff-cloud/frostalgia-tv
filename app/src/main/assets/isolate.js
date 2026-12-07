@@ -183,20 +183,151 @@
     }
   };
 
+
+  // ---- Выбор качества через родное меню плеера VK ----
+  // Мы не знаем точную разметку плеера, поэтому ищем кнопку настроек и пункты по тексту.
+  // Скрытые (display:none) элементы тоже можно «нажать» программно, поэтому меню не мелькает.
+  function allElements() {
+    var out = [];
+    (function walk(root, depth) {
+      if (!root || depth > 8 || !root.querySelectorAll) return;
+      var all = root.querySelectorAll('*');
+      for (var i = 0; i < all.length; i++) {
+        var e = all[i];
+        out.push(e);
+        if (e.shadowRoot) walk(e.shadowRoot, depth + 1);
+        if (e.tagName === 'IFRAME') {
+          try { if (e.contentDocument) walk(e.contentDocument, depth + 1); } catch (x) {}
+        }
+      }
+    })(document, 0);
+    return out;
+  }
+
+  function press(el) {
+    var types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click'];
+    for (var i = 0; i < types.length; i++) {
+      var Ctor = types[i].indexOf('pointer') === 0 && window.PointerEvent ? PointerEvent : MouseEvent;
+      el.dispatchEvent(new Ctor(types[i], { bubbles: true, cancelable: true, view: window }));
+    }
+  }
+
+  function ownText(e) {
+    var t = '';
+    for (var i = 0; i < e.childNodes.length; i++) {
+      if (e.childNodes[i].nodeType === 3) t += e.childNodes[i].nodeValue;
+    }
+    return t.replace(/\s+/g, ' ').trim();
+  }
+
+  function fullText(e) {
+    return (e.textContent || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function labelOf(e) {
+    return (e.getAttribute('aria-label') || e.getAttribute('title') || e.getAttribute('data-testid') || '');
+  }
+
+  function findGear(els) {
+    var re = /настройк|settings|качеств|quality/i;
+    for (var i = 0; i < els.length; i++) {
+      var e = els[i];
+      if (e.tagName === 'VIDEO') continue;
+      if (re.test(labelOf(e))) return e;
+    }
+    return null;
+  }
+
+  function optionRegex(q) {
+    if (q === 'auto') return /^(авто|auto)/i;
+    return new RegExp('^' + q + '\\s*p?(\\s|$)', 'i');
+  }
+
+  function findByText(els, re) {
+    // Сначала элементы, где совпадает собственный текст, потом любые с коротким полным текстом.
+    var i, e;
+    for (i = 0; i < els.length; i++) {
+      e = els[i];
+      if (re.test(ownText(e))) return e;
+    }
+    for (i = 0; i < els.length; i++) {
+      e = els[i];
+      var t = fullText(e);
+      if (t.length <= 24 && re.test(t)) return e;
+    }
+    return null;
+  }
+
+  function labelsHint(els) {
+    var seen = [];
+    for (var i = 0; i < els.length && seen.length < 8; i++) {
+      var l = labelOf(els[i]);
+      if (l && l.length < 40 && seen.indexOf(l) < 0) seen.push(l);
+    }
+    return seen.join(' | ') || 'нет подписей';
+  }
+
+  window.__frostSetQuality = function (q, manual) {
+    var busy = window.__frostQualityBusy;
+    if (busy) return;
+    window.__frostQualityBusy = true;
+    function done(msg, ok) {
+      window.__frostQualityBusy = false;
+      if (!ok || manual) report(msg);
+    }
+    try {
+      var label = q === 'auto' ? 'Авто' : q + 'p';
+      var re = optionRegex(q);
+      var els = allElements();
+      var gear = findGear(els);
+      if (!gear) {
+        // Возможно, пункты уже в разметке без кнопки.
+        var direct = findByText(els, re);
+        if (direct) { press(direct); return done('Качество: ' + label, true); }
+        return done('Не нашёл кнопку настроек плеера. Подписи: ' + labelsHint(els), false);
+      }
+      press(gear);
+      setTimeout(function () {
+        try {
+          var e1 = allElements();
+          var opt = findByText(e1, re);
+          if (opt) { press(opt); return done('Качество: ' + label, true); }
+          // Возможно, нужно сначала открыть подменю «Качество».
+          var sub = findByText(e1, /^(качество|quality)/i);
+          if (!sub) return done('Не нашёл пункт «' + label + '» в меню плеера', false);
+          press(sub);
+          setTimeout(function () {
+            try {
+              var e2 = allElements();
+              var opt2 = findByText(e2, re);
+              if (opt2) { press(opt2); return done('Качество: ' + label, true); }
+              done('Не нашёл пункт «' + label + '» в подменю качества', false);
+            } catch (err) { done('Ошибка выбора качества: ' + err.message, false); }
+          }, 500);
+        } catch (err) { done('Ошибка выбора качества: ' + err.message, false); }
+      }, 500);
+    } catch (err) {
+      done('Ошибка выбора качества: ' + err.message, false);
+    }
+  };
+
   // Пауза / продолжить (вызывается из приложения по кнопке ОК на пульте).
   window.__frostToggle = function () {
     try {
       var v = (cached && cached.isConnected) ? cached : findVideo({ shadow: 0, iframes: [] }, true);
-      if (!v) return;
+      if (!v) return '';
       if (v.paused) {
         window.__frostUserPaused = false;
         var r = v.play();
         if (r && r.catch) r.catch(function () {});
-      } else {
-        window.__frostUserPaused = true;
-        v.pause();
+        return 'Воспроизведение';
       }
-    } catch (e) {}
+      window.__frostUserPaused = true;
+      v.pause();
+      return 'Пауза';
+    } catch (e) {
+      return '';
+    }
   };
 
   function schedule() {

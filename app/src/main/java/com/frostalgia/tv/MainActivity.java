@@ -1,6 +1,9 @@
 package com.frostalgia.tv;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.DialogInterface;
+import android.content.SharedPreferences;
 import android.graphics.Color;
 import android.net.Uri;
 import android.view.Gravity;
@@ -39,17 +42,25 @@ public class MainActivity extends Activity {
     // Какую страницу открывать при запуске. Чтобы поменять канал/страницу, правится только эта строка.
     private static final String START_URL = "https://live.vkvideo.ru/frostalgia";
 
-    // Десктопная раскладка (полноценный плеер), но с НАСТОЯЩЕЙ версией движка WebView:
-    // если выдавать старый движок за новый Chrome, сайт присылает код, который он плохо тянет.
-    private static String buildUserAgent(String defaultUa) {
+    // Подпись браузера всегда с НАСТОЯЩЕЙ версией движка WebView: если выдавать старый движок
+    // за новый Chrome, сайт присылает код, который он плохо тянет.
+    // Мобильная версия обычно легче для слабых приставок, десктопная даёт полноценную страницу.
+    private static String buildUserAgent(String defaultUa, boolean mobile) {
         String ver = "113";
         java.util.regex.Matcher m = java.util.regex.Pattern.compile("Chrome/(\\d+)").matcher(defaultUa);
         if (m.find()) {
             ver = m.group(1);
         }
+        if (mobile) {
+            return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) "
+                    + "Chrome/" + ver + ".0.0.0 Mobile Safari/537.36";
+        }
         return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
                 + "Chrome/" + ver + ".0.0.0 Safari/537.36";
     }
+
+    private static final String[] QUALITY_VALUES = {"auto", "720", "480", "360", "240"};
+    private static final String[] QUALITY_LABELS = {"Авто", "720p", "480p", "360p", "240p"};
 
     // Скрипт изоляции плеера лежит в app/src/main/assets/isolate.js
 
@@ -68,6 +79,10 @@ public class MainActivity extends Activity {
             "www.googletagmanager.com", "www.google-analytics.com"
     };
 
+    private SharedPreferences prefs;
+    private String defaultUa = "";
+    private boolean longPressHandled = false;
+    private boolean qualityApplied = false;
     private FrameLayout root;
     private TextView splash;
     private int lastInjectBucket = -1;
@@ -81,6 +96,7 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemUi();
         isolateJs = readAsset("isolate.js");
+        prefs = getSharedPreferences("settings", MODE_PRIVATE);
 
         root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
@@ -119,7 +135,8 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        s.setUserAgentString(buildUserAgent(s.getUserAgentString()));
+        defaultUa = WebSettings.getDefaultUserAgent(this);
+        s.setUserAgentString(buildUserAgent(defaultUa, isMobile()));
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
         s.setBuiltInZoomControls(false);
@@ -154,6 +171,7 @@ public class MainActivity extends Activity {
             @Override
             public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
                 lastInjectBucket = -1;
+                qualityApplied = false;
             }
 
             @Override
@@ -259,15 +277,24 @@ public class MainActivity extends Activity {
         switch (keyCode) {
             case KeyEvent.KEYCODE_DPAD_CENTER:
             case KeyEvent.KEYCODE_ENTER:
+                // Короткое нажатие ОК: пауза (в onKeyUp), долгое: настройки.
+                if (event.getRepeatCount() == 0) {
+                    longPressHandled = false;
+                    event.startTracking();
+                }
+                return true;
             case KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE:
             case KeyEvent.KEYCODE_MEDIA_PLAY:
             case KeyEvent.KEYCODE_MEDIA_PAUSE:
                 if (event.getRepeatCount() == 0) {
-                    webView.evaluateJavascript("window.__frostToggle && window.__frostToggle();", null);
+                    togglePause();
                 }
                 return true;
-            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_DPAD_DOWN:
             case KeyEvent.KEYCODE_MENU:
+                showSettings();
+                return true;
+            case KeyEvent.KEYCODE_DPAD_UP:
             case KeyEvent.KEYCODE_INFO:
                 showStats();
                 return true;
@@ -277,6 +304,28 @@ public class MainActivity extends Activity {
             default:
                 return super.onKeyDown(keyCode, event);
         }
+    }
+
+    @Override
+    public boolean onKeyLongPress(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+            longPressHandled = true;
+            showSettings();
+            return true;
+        }
+        return super.onKeyLongPress(keyCode, event);
+    }
+
+    @Override
+    public boolean onKeyUp(int keyCode, KeyEvent event) {
+        if (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER) {
+            if (!longPressHandled) {
+                togglePause();
+            }
+            longPressHandled = false;
+            return true;
+        }
+        return super.onKeyUp(keyCode, event);
     }
 
     @Override
@@ -322,6 +371,119 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
+    private boolean isMobile() {
+        return prefs == null || !"desktop".equals(prefs.getString("ua", "mobile"));
+    }
+
+    private String quality() {
+        return prefs == null ? "auto" : prefs.getString("quality", "auto");
+    }
+
+    private String qualityLabel() {
+        String q = quality();
+        for (int i = 0; i < QUALITY_VALUES.length; i++) {
+            if (QUALITY_VALUES[i].equals(q)) {
+                return QUALITY_LABELS[i];
+            }
+        }
+        return QUALITY_LABELS[0];
+    }
+
+    private void togglePause() {
+        webView.evaluateJavascript("window.__frostToggle ? window.__frostToggle() : ''",
+                new android.webkit.ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        if (value != null && value.length() > 2) {
+                            Toast.makeText(MainActivity.this, value.replace("\"", ""),
+                                    Toast.LENGTH_SHORT).show();
+                        }
+                    }
+                });
+    }
+
+    private void showSettings() {
+        String[] items = {
+                "Версия сайта: " + (isMobile() ? "мобильная" : "десктопная"),
+                "Качество видео: " + qualityLabel(),
+                "Статистика воспроизведения",
+                "Закрыть"
+        };
+        new AlertDialog.Builder(this)
+                .setTitle("Настройки")
+                .setItems(items, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        if (which == 0) {
+                            chooseSiteVersion();
+                        } else if (which == 1) {
+                            chooseQuality();
+                        } else if (which == 2) {
+                            showStats();
+                        }
+                    }
+                })
+                .show();
+    }
+
+    private void chooseSiteVersion() {
+        String[] items = {"Мобильная (легче для слабых ТВ)", "Десктопная"};
+        new AlertDialog.Builder(this)
+                .setTitle("Версия сайта")
+                .setSingleChoiceItems(items, isMobile() ? 0 : 1, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        d.dismiss();
+                        boolean mobile = which == 0;
+                        if (mobile != isMobile()) {
+                            prefs.edit().putString("ua", mobile ? "mobile" : "desktop").apply();
+                            webView.getSettings().setUserAgentString(buildUserAgent(defaultUa, mobile));
+                            showSplash();
+                            webView.loadUrl(START_URL);
+                        }
+                    }
+                })
+                .show();
+    }
+
+    private void chooseQuality() {
+        int checked = 0;
+        for (int i = 0; i < QUALITY_VALUES.length; i++) {
+            if (QUALITY_VALUES[i].equals(quality())) {
+                checked = i;
+            }
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("Качество видео")
+                .setSingleChoiceItems(QUALITY_LABELS, checked, new DialogInterface.OnClickListener() {
+                    @Override
+                    public void onClick(DialogInterface d, int which) {
+                        d.dismiss();
+                        prefs.edit().putString("quality", QUALITY_VALUES[which]).apply();
+                        applyQuality(true);
+                    }
+                })
+                .show();
+    }
+
+    /** Просит скрипт выбрать качество в меню плеера VK. manual: показывать сообщение и об успехе. */
+    private void applyQuality(boolean manual) {
+        if (webView == null) {
+            return;
+        }
+        webView.evaluateJavascript("window.__frostSetQuality && window.__frostSetQuality('"
+                + quality() + "'," + manual + ")", null);
+    }
+
+    private void showSplash() {
+        if (splash != null && splash.getParent() == null) {
+            root.addView(splash, new FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        }
+        handler.removeCallbacks(hideSplashRunnable);
+        handler.postDelayed(hideSplashRunnable, SPLASH_TIMEOUT_MS);
+    }
+
     /** Показывает версию движка и статистику воспроизведения (кнопка «вверх» на пульте). */
     private void showStats() {
         final String engine = webView.getSettings().getUserAgentString();
@@ -355,6 +517,21 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public void ready() {
             runOnUiThread(hideSplashRunnable);
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    if (!qualityApplied && !"auto".equals(quality())) {
+                        qualityApplied = true;
+                        // Даём плееру пару секунд, чтобы отрисовать своё меню.
+                        handler.postDelayed(new Runnable() {
+                            @Override
+                            public void run() {
+                                applyQuality(false);
+                            }
+                        }, 3000);
+                    }
+                }
+            });
         }
 
         @JavascriptInterface
