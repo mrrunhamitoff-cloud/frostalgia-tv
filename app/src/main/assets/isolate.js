@@ -1,11 +1,17 @@
 (function () {
   if (window.__frostInstalled) return;
+  if (!document.documentElement) return;
   window.__frostInstalled = true;
 
   var started = Date.now();
   var cached = null;
   var reported = false;
   var errorReported = false;
+  var readySent = false;
+  var lastDeep = 0;
+  var lastStats = { shadow: 0, iframes: [] };
+  var observer = null;
+  var scheduled = false;
   var SKIP = /^(SCRIPT|STYLE|LINK|META|TITLE|HEAD|NOSCRIPT)$/;
 
   function report(msg) {
@@ -45,9 +51,11 @@
     return r.width * r.height;
   }
 
-  function findVideo(stats) {
+  function findVideo(stats, allowDeep) {
     var list = [];
-    collect(document, list, 0, stats);
+    var fast = document.getElementsByTagName('video');
+    for (var f = 0; f < fast.length; f++) list.push(fast[f]);
+    if (!list.length && allowDeep) collect(document, list, 0, stats);
     if (!list.length) return null;
     var best = list[0];
     for (var i = 1; i < list.length; i++) {
@@ -113,18 +121,22 @@
   }
 
   function run() {
-    var stats = { shadow: 0, iframes: [] };
     var v = cached;
     if (!v || !v.isConnected) {
-      v = findVideo(stats);
+      var deep = Date.now() - lastDeep > 1000;
+      if (deep) {
+        lastDeep = Date.now();
+        lastStats = { shadow: 0, iframes: [] };
+      }
+      v = findVideo(lastStats, deep);
       cached = v;
     }
     if (!v) {
       if (!reported && Date.now() - started > 20000) {
         reported = true;
-        var srcs = stats.iframes.slice(0, 2).map(function (s) { return String(s).substring(0, 70); });
-        report('Видео не найдено. iframe: ' + stats.iframes.length + ' ' + srcs.join(' | ') +
-               '; shadow: ' + stats.shadow);
+        var srcs = lastStats.iframes.slice(0, 2).map(function (s) { return String(s).substring(0, 70); });
+        report('Видео не найдено. iframe: ' + lastStats.iframes.length + ' ' + srcs.join(' | ') +
+               '; shadow: ' + lastStats.shadow);
       }
       return;
     }
@@ -135,6 +147,14 @@
     if (v.paused && !window.__frostUserPaused) {
       var r = v.play();
       if (r && r.catch) r.catch(function () {});
+    }
+    if (!readySent) {
+      readySent = true;
+      try { if (window.FrostBridge && window.FrostBridge.ready) window.FrostBridge.ready(); } catch (e) {}
+    }
+    if (observer) {
+      observer.disconnect();
+      observer = null;
     }
   }
 
@@ -152,7 +172,7 @@
   // Пауза / продолжить (вызывается из приложения по кнопке ОК на пульте).
   window.__frostToggle = function () {
     try {
-      var v = (cached && cached.isConnected) ? cached : findVideo({ shadow: 0, iframes: [] });
+      var v = (cached && cached.isConnected) ? cached : findVideo({ shadow: 0, iframes: [] }, true);
       if (!v) return;
       if (v.paused) {
         window.__frostUserPaused = false;
@@ -165,6 +185,16 @@
     } catch (e) {}
   };
 
+  function schedule() {
+    if (scheduled) return;
+    scheduled = true;
+    setTimeout(function () { scheduled = false; safeRun(); }, 120);
+  }
+
   safeRun();
-  setInterval(safeRun, 1000);
+  if (!cached && window.MutationObserver) {
+    observer = new MutationObserver(schedule);
+    observer.observe(document.documentElement, { childList: true, subtree: true });
+  }
+  setInterval(safeRun, 2000);
 })();

@@ -2,6 +2,8 @@ package com.frostalgia.tv;
 
 import android.app.Activity;
 import android.graphics.Color;
+import android.net.Uri;
+import android.view.Gravity;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -15,13 +17,18 @@ import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
+import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.FrameLayout;
+import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
+import java.util.HashMap;
 
 /**
  * Полноэкранный плеер одного ТВ-канала: открывает страницу канала в WebView
@@ -41,6 +48,22 @@ public class MainActivity extends Activity {
 
     private static final long RELOAD_DELAY_MS = 5000;
 
+    // Через сколько убрать заставку, даже если видео так и не найдено (чтобы не висеть вечно).
+    private static final long SPLASH_TIMEOUT_MS = 25000;
+
+    // Не грузить картинки и шрифты: для видео они не нужны, а страницу VK это сильно ускоряет.
+    // Если вдруг что-то перестанет работать, поставьте false.
+    private static final boolean BLOCK_IMAGES_AND_FONTS = true;
+
+    // Счётчики и аналитика, которые тоже тормозят запуск.
+    private static final String[] BLOCKED_HOSTS = {
+            "mc.yandex.ru", "mc.yandex.com", "top-fwz1.mail.ru", "counter.yadro.ru",
+            "www.googletagmanager.com", "www.google-analytics.com"
+    };
+
+    private FrameLayout root;
+    private TextView splash;
+    private int lastInjectBucket = -1;
     private WebView webView;
     private String isolateJs = "";
     private final Handler handler = new Handler(Looper.getMainLooper());
@@ -51,7 +74,22 @@ public class MainActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemUi();
         isolateJs = readAsset("isolate.js");
+
+        root = new FrameLayout(this);
+        root.setBackgroundColor(Color.BLACK);
+        setContentView(root);
+
+        splash = new TextView(this);
+        splash.setText("Frostalgia ТВ\nЗагрузка…");
+        splash.setTextColor(Color.WHITE);
+        splash.setTextSize(26);
+        splash.setGravity(Gravity.CENTER);
+        splash.setBackgroundColor(Color.BLACK);
+
         createWebView();
+        root.addView(splash, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+        handler.postDelayed(hideSplashRunnable, SPLASH_TIMEOUT_MS);
         if (savedInstanceState == null) {
             webView.loadUrl(START_URL);
         } else {
@@ -62,11 +100,12 @@ public class MainActivity extends Activity {
     private void createWebView() {
         webView = new WebView(this);
         webView.setBackgroundColor(Color.BLACK);
-        webView.setLayoutParams(new ViewGroup.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        webView.setLayoutParams(new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
         webView.setFocusable(false);
         webView.setFocusableInTouchMode(false);
-        setContentView(webView);
+        // Заставка (если она уже есть) остаётся поверх WebView.
+        root.addView(webView, 0);
 
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
@@ -84,7 +123,18 @@ public class MainActivity extends Activity {
         cm.setAcceptCookie(true);
         cm.setAcceptThirdPartyCookies(webView, true);
 
-        webView.setWebChromeClient(new WebChromeClient());
+        webView.setWebChromeClient(new WebChromeClient() {
+            @Override
+            public void onProgressChanged(WebView view, int newProgress) {
+                // Скрипт идемпотентный: пробуем несколько раз по ходу загрузки,
+                // чтобы спрятать лишнее как только появится плеер.
+                int bucket = newProgress / 15;
+                if (bucket != lastInjectBucket && newProgress > 0) {
+                    lastInjectBucket = bucket;
+                    view.evaluateJavascript(isolateJs, null);
+                }
+            }
+        });
         webView.addJavascriptInterface(new Bridge(), "FrostBridge");
         webView.setWebViewClient(new WebViewClient() {
             @Override
@@ -95,8 +145,22 @@ public class MainActivity extends Activity {
             }
 
             @Override
+            public void onPageStarted(WebView view, String url, android.graphics.Bitmap favicon) {
+                lastInjectBucket = -1;
+            }
+
+            @Override
             public void onPageFinished(WebView view, String url) {
                 view.evaluateJavascript(isolateJs, null);
+            }
+
+            @Override
+            public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request) {
+                if (shouldBlock(request)) {
+                    return new WebResourceResponse("text/plain", "UTF-8", 204, "No Content",
+                            new HashMap<String, String>(), new ByteArrayInputStream(new byte[0]));
+                }
+                return null;
             }
 
             @Override
@@ -127,16 +191,50 @@ public class MainActivity extends Activity {
         webView.loadUrl(START_URL);
     }
 
+    private final Runnable reloadRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (webView != null) {
+                webView.loadUrl(START_URL);
+            }
+        }
+    };
+
+    private final Runnable hideSplashRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (splash != null && splash.getParent() != null) {
+                root.removeView(splash);
+            }
+        }
+    };
+
     private void scheduleReload() {
-        handler.removeCallbacksAndMessages(null);
-        handler.postDelayed(new Runnable() {
-            @Override
-            public void run() {
-                if (webView != null) {
-                    webView.loadUrl(START_URL);
+        handler.removeCallbacks(reloadRunnable);
+        handler.postDelayed(reloadRunnable, RELOAD_DELAY_MS);
+    }
+
+    private boolean shouldBlock(WebResourceRequest request) {
+        Uri uri = request.getUrl();
+        String host = uri.getHost();
+        if (host != null) {
+            for (String h : BLOCKED_HOSTS) {
+                if (host.equals(h)) {
+                    return true;
                 }
             }
-        }, RELOAD_DELAY_MS);
+        }
+        if (BLOCK_IMAGES_AND_FONTS && !request.isForMainFrame()) {
+            String path = uri.getPath();
+            if (path != null) {
+                String p = path.toLowerCase();
+                return p.endsWith(".png") || p.endsWith(".jpg") || p.endsWith(".jpeg")
+                        || p.endsWith(".gif") || p.endsWith(".webp") || p.endsWith(".avif")
+                        || p.endsWith(".svg") || p.endsWith(".ico") || p.endsWith(".woff")
+                        || p.endsWith(".woff2") || p.endsWith(".ttf") || p.endsWith(".otf");
+            }
+        }
+        return false;
     }
 
     private void hideSystemUi() {
@@ -228,6 +326,12 @@ public class MainActivity extends Activity {
 
     /** Мост для сообщений от скрипта (показываются на экране, если плеер не найден). */
     private class Bridge {
+        /** Видео найдено и растянуто на весь экран: убираем заставку. */
+        @JavascriptInterface
+        public void ready() {
+            runOnUiThread(hideSplashRunnable);
+        }
+
         @JavascriptInterface
         public void report(final String message) {
             runOnUiThread(new Runnable() {
