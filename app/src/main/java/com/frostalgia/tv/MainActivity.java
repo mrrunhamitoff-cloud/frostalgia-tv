@@ -2,7 +2,6 @@ package com.frostalgia.tv;
 
 import android.app.Activity;
 import android.graphics.Color;
-import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -11,6 +10,7 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.webkit.CookieManager;
+import android.webkit.JavascriptInterface;
 import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceError;
@@ -18,6 +18,10 @@ import android.webkit.WebResourceRequest;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
+import android.widget.Toast;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
 
 /**
  * Полноэкранный плеер одного ТВ-канала: открывает страницу канала в WebView
@@ -33,47 +37,12 @@ public class MainActivity extends Activity {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     + "Chrome/134.0.0.0 Safari/537.36";
 
-    // Скрипт, который находит <video>, растягивает его на весь экран и прячет всё остальное.
-    // Запускается раз в секунду, потому что страница может перерисоваться сама.
-    private static final String ISOLATE_JS =
-            "(function(){"
-                    + "if(window.__frostInstalled)return;window.__frostInstalled=true;"
-                    + "function imp(el,css){for(var k in css){el.style.setProperty(k,css[k],'important');}}"
-                    + "function run(){"
-                    + "var v=document.querySelector('video');"
-                    + "if(!v)return;"
-                    + "var el=v;"
-                    + "while(el&&el!==document.body&&el.parentElement){"
-                    + "var p=el.parentElement;"
-                    + "for(var i=0;i<p.children.length;i++){"
-                    + "var s=p.children[i];"
-                    + "if(s!==el&&s.tagName!=='SCRIPT'&&s.tagName!=='STYLE'&&s.tagName!=='LINK'){"
-                    + "s.style.setProperty('display','none','important');}}"
-                    + "if(el!==v){imp(el,{'transform':'none','filter':'none','contain':'none',"
-                    + "'overflow':'visible','margin':'0','padding':'0','border':'0','max-width':'none',"
-                    + "'max-height':'none'});}"
-                    + "el=p;}"
-                    + "imp(document.documentElement,{'background':'#000','overflow':'hidden'});"
-                    + "imp(document.body,{'background':'#000','overflow':'hidden','margin':'0','padding':'0'});"
-                    + "imp(v,{'position':'fixed','top':'0','left':'0','width':'100vw','height':'100vh',"
-                    + "'z-index':'2147483647','background':'#000','object-fit':'contain','display':'block'});"
-                    + "v.removeAttribute('controls');"
-                    + "if(v.muted){v.muted=false;}"
-                    + "if(v.volume===0){v.volume=1;}"
-                    + "if(v.paused&&!window.__frostUserPaused){var r=v.play();if(r&&r.catch){r.catch(function(){});}}"
-                    + "}"
-                    + "run();setInterval(run,1000);"
-                    + "})();";
-
-    // Пауза / продолжить по кнопке ОК или Play/Pause на пульте.
-    private static final String TOGGLE_JS =
-            "(function(){var v=document.querySelector('video');if(!v)return;"
-                    + "if(v.paused){window.__frostUserPaused=false;var r=v.play();if(r&&r.catch){r.catch(function(){});}}"
-                    + "else{window.__frostUserPaused=true;v.pause();}})();";
+    // Скрипт изоляции плеера лежит в app/src/main/assets/isolate.js
 
     private static final long RELOAD_DELAY_MS = 5000;
 
     private WebView webView;
+    private String isolateJs = "";
     private final Handler handler = new Handler(Looper.getMainLooper());
 
     @Override
@@ -81,6 +50,7 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         hideSystemUi();
+        isolateJs = readAsset("isolate.js");
         createWebView();
         if (savedInstanceState == null) {
             webView.loadUrl(START_URL);
@@ -115,6 +85,7 @@ public class MainActivity extends Activity {
         cm.setAcceptThirdPartyCookies(webView, true);
 
         webView.setWebChromeClient(new WebChromeClient());
+        webView.addJavascriptInterface(new Bridge(), "FrostBridge");
         webView.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
@@ -125,7 +96,7 @@ public class MainActivity extends Activity {
 
             @Override
             public void onPageFinished(WebView view, String url) {
-                view.evaluateJavascript(ISOLATE_JS, null);
+                view.evaluateJavascript(isolateJs, null);
             }
 
             @Override
@@ -187,7 +158,7 @@ public class MainActivity extends Activity {
             case KeyEvent.KEYCODE_MEDIA_PLAY:
             case KeyEvent.KEYCODE_MEDIA_PAUSE:
                 if (event.getRepeatCount() == 0) {
-                    webView.evaluateJavascript(TOGGLE_JS, null);
+                    webView.evaluateJavascript("window.__frostToggle && window.__frostToggle();", null);
                 }
                 return true;
             case KeyEvent.KEYCODE_BACK:
@@ -239,5 +210,32 @@ public class MainActivity extends Activity {
             webView = null;
         }
         super.onDestroy();
+    }
+
+    private String readAsset(String name) {
+        try (InputStream in = getAssets().open(name)) {
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            return out.toString("UTF-8");
+        } catch (Exception e) {
+            return "";
+        }
+    }
+
+    /** Мост для сообщений от скрипта (показываются на экране, если плеер не найден). */
+    private class Bridge {
+        @JavascriptInterface
+        public void report(final String message) {
+            runOnUiThread(new Runnable() {
+                @Override
+                public void run() {
+                    Toast.makeText(MainActivity.this, message, Toast.LENGTH_LONG).show();
+                }
+            });
+        }
     }
 }
