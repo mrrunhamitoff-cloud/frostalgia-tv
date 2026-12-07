@@ -39,10 +39,17 @@ public class MainActivity extends Activity {
     // Какую страницу открывать при запуске. Чтобы поменять канал/страницу, правится только эта строка.
     private static final String START_URL = "https://live.vkvideo.ru/frostalgia";
 
-    // Десктопный Chrome: на ТВ нужна полная версия плеера, а не мобильная вёрстка.
-    private static final String USER_AGENT =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                    + "Chrome/134.0.0.0 Safari/537.36";
+    // Десктопная раскладка (полноценный плеер), но с НАСТОЯЩЕЙ версией движка WebView:
+    // если выдавать старый движок за новый Chrome, сайт присылает код, который он плохо тянет.
+    private static String buildUserAgent(String defaultUa) {
+        String ver = "113";
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("Chrome/(\\d+)").matcher(defaultUa);
+        if (m.find()) {
+            ver = m.group(1);
+        }
+        return "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
+                + "Chrome/" + ver + ".0.0.0 Safari/537.36";
+    }
 
     // Скрипт изоляции плеера лежит в app/src/main/assets/isolate.js
 
@@ -112,7 +119,7 @@ public class MainActivity extends Activity {
         s.setDomStorageEnabled(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setMixedContentMode(WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE);
-        s.setUserAgentString(USER_AGENT);
+        s.setUserAgentString(buildUserAgent(s.getUserAgentString()));
         s.setUseWideViewPort(true);
         s.setLoadWithOverviewMode(true);
         s.setBuiltInZoomControls(false);
@@ -259,6 +266,11 @@ public class MainActivity extends Activity {
                     webView.evaluateJavascript("window.__frostToggle && window.__frostToggle();", null);
                 }
                 return true;
+            case KeyEvent.KEYCODE_DPAD_UP:
+            case KeyEvent.KEYCODE_MENU:
+            case KeyEvent.KEYCODE_INFO:
+                showStats();
+                return true;
             case KeyEvent.KEYCODE_BACK:
                 finish();
                 return true;
@@ -308,6 +320,19 @@ public class MainActivity extends Activity {
             webView = null;
         }
         super.onDestroy();
+    }
+
+    /** Показывает версию движка и статистику воспроизведения (кнопка «вверх» на пульте). */
+    private void showStats() {
+        final String engine = webView.getSettings().getUserAgentString();
+        webView.evaluateJavascript("window.__frostStats ? window.__frostStats() : 'нет данных'",
+                new android.webkit.ValueCallback<String>() {
+                    @Override
+                    public void onReceiveValue(String value) {
+                        String v = value == null ? "" : value.replace("\"", "");
+                        Toast.makeText(MainActivity.this, v + "\n" + engine, Toast.LENGTH_LONG).show();
+                    }
+                });
     }
 
     private String readAsset(String name) {

@@ -169,6 +169,20 @@
     }
   }
 
+  // Статистика воспроизведения для диагностики лагов.
+  window.__frostStats = function () {
+    try {
+      var v = (cached && cached.isConnected) ? cached : findVideo({ shadow: 0, iframes: [] }, true);
+      if (!v) return 'видео не найдено';
+      var q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : null;
+      var out = v.videoWidth + 'x' + v.videoHeight;
+      if (q) out += ', кадров: ' + q.totalVideoFrames + ', потеряно: ' + q.droppedVideoFrames;
+      return out;
+    } catch (e) {
+      return 'ошибка: ' + e.message;
+    }
+  };
+
   // Пауза / продолжить (вызывается из приложения по кнопке ОК на пульте).
   window.__frostToggle = function () {
     try {
